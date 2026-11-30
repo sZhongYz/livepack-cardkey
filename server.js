@@ -15,9 +15,13 @@ if (!PRIVATE_KEY) {
   process.exit(1);
 }
 
+const dbUrl = process.env.DATABASE_URL || '';
+const needSsl = process.env.PGSSL === '1' || process.env.PGSSL === 'true' ||
+  /sslmode=require|neon\.tech|supabase|render\.com|railway|azure|amazonaws/i.test(dbUrl);
+
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: process.env.PGSSL === '1' ? { rejectUnauthorized: false } : undefined,
+  connectionString: dbUrl,
+  ssl: needSsl ? { rejectUnauthorized: false } : undefined,
   max: 5
 });
 
@@ -118,7 +122,14 @@ async function checkLicense(rawKey, deviceId, bind) {
   return { ok: true, lic, expires, token };
 }
 
-app.get('/health', (req, res) => res.json({ ok: true, service: 'livepack-cardkey' }));
+app.get('/health', async (req, res) => {
+  try {
+    await pool.query('select 1');
+    res.json({ ok: true, service: 'livepack-cardkey', db: 'ok' });
+  } catch (e) {
+    res.status(500).json({ ok: false, service: 'livepack-cardkey', db: 'fail', msg: e.message });
+  }
+});
 
 // 首次激活（绑定设备）
 app.post('/api/activate', async (req, res) => {
@@ -254,6 +265,21 @@ app.post('/api/admin/reset-devices', adminOnly, async (req, res) => {
     res.json({ ok: true, removed: r.rowCount });
   } catch (e) {
     console.error('[reset-devices]', e);
+    res.status(500).json({ ok: false, msg: '服务器错误' });
+  }
+});
+
+// 删除卡密（彻底失效，激活记录一并删除）
+app.post('/api/admin/delete', adminOnly, async (req, res) => {
+  try {
+    const { key, id } = req.body || {};
+    if (!key && !id) return fail(res, 400, '缺少卡密');
+    const r = key
+      ? await pool.query('delete from licenses where key_hash = $1', [sha256(normalizeKey(key))])
+      : await pool.query('delete from licenses where id = $1', [id]);
+    res.json({ ok: true, removed: r.rowCount });
+  } catch (e) {
+    console.error('[delete]', e);
     res.status(500).json({ ok: false, msg: '服务器错误' });
   }
 });
