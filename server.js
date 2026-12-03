@@ -27,17 +27,66 @@ const app = express();
 app.use(express.json({ limit: '32kb' }));
 const rawZipBody = express.raw({ type: '*/*', limit: '512mb' });
 
-// ============ 更新包托管（把 zip 和 update.json 放到 public/） ============
+// ============ 更新包托管 ============
+// 优先存数据库（Hostless 等平台的运行目录是只读的，不能落盘）；
+// 本地/可写环境仍会同时写 public/，兼容原来的拖文件方式。
 const UPDATE_DIR = process.env.UPDATE_DIR || path.join(__dirname, 'public');
 app.use('/dl', express.static(UPDATE_DIR, {
   setHeaders: (res) => res.setHeader('Cache-Control', 'no-store')
 }));
 
 let manifestCache = { file: '', mtimeMs: 0, data: null, sha: '' };
+let updateTableReady = false;
 
-// 最新版本信息（更新器启动更新时读取）
-app.get('/api/update/latest', (req, res) => {
+async function ensureUpdateTable() {
+  if (updateTableReady) return;
+  await pool.query(`create table if not exists update_packages (
+    id bigserial primary key,
+    version text not null,
+    file_name text not null,
+    sha256 text not null,
+    size bigint not null,
+    notes text default '',
+    force boolean default false,
+    content bytea not null,
+    created_at timestamptz default now()
+  )`);
+  updateTableReady = true;
+}
+
+async function latestFromDb() {
+  await ensureUpdateTable();
+  const { rows } = await pool.query(
+    'select version, file_name, sha256, size, notes, force from update_packages order by id desc limit 1');
+  return rows[0] || null;
+}
+
+function absoluteUrl(req, file) {
+  const proto = String(req.get('x-forwarded-proto') || req.protocol).split(',')[0].trim();
+  return proto + '://' + req.get('host') + '/dl/' + encodeURIComponent(file);
+}
+
+// 最新版本信息（启动器 / 更新器读取）
+app.get('/api/update/latest', async (req, res) => {
   try {
+    // 1) 数据库优先
+    try {
+      const row = await latestFromDb();
+      if (row) {
+        return res.json({
+          ok: true,
+          version: row.version || '',
+          url: absoluteUrl(req, row.file_name),
+          sha256: row.sha256 || '',
+          force: !!row.force,
+          notes: row.notes || ''
+        });
+      }
+    } catch (e) {
+      console.error('[update-latest-db]', e.message);
+    }
+
+    // 2) 老的文件清单兜底
     const mf = process.env.UPDATE_MANIFEST || path.join(UPDATE_DIR, 'update.json');
     if (!fs.existsSync(mf)) return fail(res, 404, '服务器还没有发布更新包');
     const st = fs.statSync(mf);
@@ -61,6 +110,25 @@ app.get('/api/update/latest', (req, res) => {
     res.json({ ok: true, version: m.version || '', url: url, sha256: sha, force: !!m.force, notes: m.notes || '' });
   } catch (e) {
     console.error('[update-latest]', e);
+    res.status(500).json({ ok: false, msg: '服务器错误' });
+  }
+});
+
+// 从数据库下载更新包（静态文件找不到时兜底）
+app.get('/dl/:name', async (req, res) => {
+  try {
+    await ensureUpdateTable();
+    const { rows } = await pool.query(
+      'select file_name, content from update_packages where file_name = $1 order by id desc limit 1',
+      [req.params.name]);
+    const row = rows[0];
+    if (!row) return fail(res, 404, '更新包不存在');
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="update.zip"');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(row.content);
+  } catch (e) {
+    console.error('[dl-db]', e);
     res.status(500).json({ ok: false, msg: '服务器错误' });
   }
 });
@@ -107,7 +175,7 @@ function fail(res, code, msg) {
 // ============ 发布更新包（管理端）：请求体直接是 zip 字节 ============
 // 发布器 exe 用：POST /api/admin/publish
 // 头：x-admin-token、x-update-version、x-file-name(encodeURIComponent)、x-update-notes(encodeURIComponent)
-app.post('/api/admin/publish', adminOnly, rawZipBody, (req, res) => {
+app.post('/api/admin/publish', adminOnly, rawZipBody, async (req, res) => {
   try {
     if (!Buffer.isBuffer(req.body) || req.body.length === 0) return fail(res, 400, '没有收到更新包数据');
 
@@ -122,19 +190,45 @@ app.post('/api/admin/publish', adminOnly, rawZipBody, (req, res) => {
     let notes = '';
     try { notes = decodeURIComponent(String(req.get('x-update-notes') || '')).slice(0, 500); } catch (e) { notes = ''; }
     const force = String(req.get('x-update-force') || '') === '1';
-
-    if (!fs.existsSync(UPDATE_DIR)) fs.mkdirSync(UPDATE_DIR, { recursive: true });
-    fs.writeFileSync(path.join(UPDATE_DIR, fileName), req.body);
     const sha = crypto.createHash('sha256').update(req.body).digest('hex');
 
-    const mf = process.env.UPDATE_MANIFEST || path.join(UPDATE_DIR, 'update.json');
-    const manifest = { version: version, file: fileName, sha256: sha, force: force, notes: notes };
-    fs.writeFileSync(mf, JSON.stringify(manifest, null, 2) + '\n');
-    manifestCache = { file: '', mtimeMs: 0, data: null, sha: '' };
+    // 1) 存数据库（主方案，Hostless 只读目录也能用）
+    let saved = false;
+    try {
+      await ensureUpdateTable();
+      await pool.query(
+        'insert into update_packages (version, file_name, sha256, size, notes, force, content) values ($1,$2,$3,$4,$5,$6,$7)',
+        [version, fileName, sha, req.body.length, notes, force, req.body]);
+      // 只保留最近 10 个包，避免数据库无限膨胀
+      await pool.query('delete from update_packages where id not in (select id from update_packages order by id desc limit 10)');
+      saved = true;
+    } catch (e) {
+      console.error('[publish-db]', e);
+    }
 
-    const proto = String(req.get('x-forwarded-proto') || req.protocol).split(',')[0].trim();
-    const url = proto + '://' + req.get('host') + '/dl/' + encodeURIComponent(fileName);
-    res.json({ ok: true, version: version, file: fileName, sha256: sha, size: req.body.length, url: url });
+    // 2) 可写环境下再写一份到 public/，兼容原来的方式
+    try {
+      if (!fs.existsSync(UPDATE_DIR)) fs.mkdirSync(UPDATE_DIR, { recursive: true });
+      fs.writeFileSync(path.join(UPDATE_DIR, fileName), req.body);
+      const mf = process.env.UPDATE_MANIFEST || path.join(UPDATE_DIR, 'update.json');
+      const manifest = { version: version, file: fileName, sha256: sha, force: force, notes: notes };
+      fs.writeFileSync(mf, JSON.stringify(manifest, null, 2) + '\n');
+      manifestCache = { file: '', mtimeMs: 0, data: null, sha: '' };
+      saved = true;
+    } catch (e) {
+      // 只读文件系统，忽略即可
+    }
+
+    if (!saved) return fail(res, 500, '保存更新包失败，请检查数据库连接和环境变量');
+
+    res.json({
+      ok: true,
+      version: version,
+      file: fileName,
+      sha256: sha,
+      size: req.body.length,
+      url: absoluteUrl(req, fileName)
+    });
   } catch (e) {
     console.error('[publish]', e);
     res.status(500).json({ ok: false, msg: '服务器错误' });
