@@ -2,6 +2,8 @@
 
 const express = require('express');
 const crypto = require('crypto');
+const path = require('path');
+const fs = require('fs');
 const { Pool } = require('pg');
 
 const PORT = process.env.PORT || 3000;
@@ -15,18 +17,53 @@ if (!PRIVATE_KEY) {
   process.exit(1);
 }
 
-const dbUrl = process.env.DATABASE_URL || '';
-const needSsl = process.env.PGSSL === '1' || process.env.PGSSL === 'true' ||
-  /sslmode=require|neon\.tech|supabase|render\.com|railway|azure|amazonaws/i.test(dbUrl);
-
 const pool = new Pool({
-  connectionString: dbUrl,
-  ssl: needSsl ? { rejectUnauthorized: false } : undefined,
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.PGSSL === '1' ? { rejectUnauthorized: false } : undefined,
   max: 5
 });
 
 const app = express();
 app.use(express.json({ limit: '32kb' }));
+const rawZipBody = express.raw({ type: '*/*', limit: '512mb' });
+
+// ============ 更新包托管（把 zip 和 update.json 放到 public/） ============
+const UPDATE_DIR = process.env.UPDATE_DIR || path.join(__dirname, 'public');
+app.use('/dl', express.static(UPDATE_DIR, {
+  setHeaders: (res) => res.setHeader('Cache-Control', 'no-store')
+}));
+
+let manifestCache = { file: '', mtimeMs: 0, data: null, sha: '' };
+
+// 最新版本信息（更新器启动更新时读取）
+app.get('/api/update/latest', (req, res) => {
+  try {
+    const mf = process.env.UPDATE_MANIFEST || path.join(UPDATE_DIR, 'update.json');
+    if (!fs.existsSync(mf)) return fail(res, 404, '服务器还没有发布更新包');
+    const st = fs.statSync(mf);
+    if (manifestCache.file !== mf || manifestCache.mtimeMs !== st.mtimeMs) {
+      manifestCache = { file: mf, mtimeMs: st.mtimeMs, data: JSON.parse(fs.readFileSync(mf, 'utf8')), sha: '' };
+    }
+    const m = manifestCache.data || {};
+    let url = m.url || (m.file ? '/dl/' + encodeURIComponent(m.file) : '');
+    if (url && !/^https?:/i.test(url)) {
+      const proto = String(req.get('x-forwarded-proto') || req.protocol).split(',')[0].trim();
+      url = proto + '://' + req.get('host') + url;
+    }
+    let sha = m.sha256 || '';
+    if (!sha && m.file) {
+      if (!manifestCache.sha) {
+        const fp = path.join(UPDATE_DIR, m.file);
+        if (fs.existsSync(fp)) manifestCache.sha = crypto.createHash('sha256').update(fs.readFileSync(fp)).digest('hex');
+      }
+      sha = manifestCache.sha;
+    }
+    res.json({ ok: true, version: m.version || '', url: url, sha256: sha, force: !!m.force, notes: m.notes || '' });
+  } catch (e) {
+    console.error('[update-latest]', e);
+    res.status(500).json({ ok: false, msg: '服务器错误' });
+  }
+});
 
 function sha256(text) {
   return crypto.createHash('sha256').update(text).digest('hex');
@@ -66,6 +103,43 @@ function adminOnly(req, res, next) {
 function fail(res, code, msg) {
   return res.status(code).json({ ok: false, msg });
 }
+
+// ============ 发布更新包（管理端）：请求体直接是 zip 字节 ============
+// 发布器 exe 用：POST /api/admin/publish
+// 头：x-admin-token、x-update-version、x-file-name(encodeURIComponent)、x-update-notes(encodeURIComponent)
+app.post('/api/admin/publish', adminOnly, rawZipBody, (req, res) => {
+  try {
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) return fail(res, 400, '没有收到更新包数据');
+
+    const version = String(req.get('x-update-version') || '').trim().replace(/^v/i, '');
+    if (!/^[0-9A-Za-z._-]{1,32}$/.test(version)) return fail(res, 400, '版本号不合法');
+
+    let fileName = '';
+    try { fileName = decodeURIComponent(String(req.get('x-file-name') || '').trim()); } catch (e) { fileName = ''; }
+    if (!fileName || !/\.zip$/i.test(fileName)) fileName = '架空弹幕更新包' + version + '.zip';
+    fileName = path.basename(fileName).replace(/[\\/:*?"<>|]/g, '_');
+
+    let notes = '';
+    try { notes = decodeURIComponent(String(req.get('x-update-notes') || '')).slice(0, 500); } catch (e) { notes = ''; }
+    const force = String(req.get('x-update-force') || '') === '1';
+
+    if (!fs.existsSync(UPDATE_DIR)) fs.mkdirSync(UPDATE_DIR, { recursive: true });
+    fs.writeFileSync(path.join(UPDATE_DIR, fileName), req.body);
+    const sha = crypto.createHash('sha256').update(req.body).digest('hex');
+
+    const mf = process.env.UPDATE_MANIFEST || path.join(UPDATE_DIR, 'update.json');
+    const manifest = { version: version, file: fileName, sha256: sha, force: force, notes: notes };
+    fs.writeFileSync(mf, JSON.stringify(manifest, null, 2) + '\n');
+    manifestCache = { file: '', mtimeMs: 0, data: null, sha: '' };
+
+    const proto = String(req.get('x-forwarded-proto') || req.protocol).split(',')[0].trim();
+    const url = proto + '://' + req.get('host') + '/dl/' + encodeURIComponent(fileName);
+    res.json({ ok: true, version: version, file: fileName, sha256: sha, size: req.body.length, url: url });
+  } catch (e) {
+    console.error('[publish]', e);
+    res.status(500).json({ ok: false, msg: '服务器错误' });
+  }
+});
 
 // 校验卡密与设备，bind=true 时自动绑定设备
 async function checkLicense(rawKey, deviceId, bind) {
@@ -122,14 +196,7 @@ async function checkLicense(rawKey, deviceId, bind) {
   return { ok: true, lic, expires, token };
 }
 
-app.get('/health', async (req, res) => {
-  try {
-    await pool.query('select 1');
-    res.json({ ok: true, service: 'livepack-cardkey', db: 'ok' });
-  } catch (e) {
-    res.status(500).json({ ok: false, service: 'livepack-cardkey', db: 'fail', msg: e.message });
-  }
-});
+app.get('/health', (req, res) => res.json({ ok: true, service: 'livepack-cardkey' }));
 
 // 首次激活（绑定设备）
 app.post('/api/activate', async (req, res) => {
@@ -269,7 +336,7 @@ app.post('/api/admin/reset-devices', adminOnly, async (req, res) => {
   }
 });
 
-// 删除卡密（彻底失效，激活记录一并删除）
+// 删除卡密（连同设备绑定一起删）
 app.post('/api/admin/delete', adminOnly, async (req, res) => {
   try {
     const { key, id } = req.body || {};
@@ -277,6 +344,7 @@ app.post('/api/admin/delete', adminOnly, async (req, res) => {
     const r = key
       ? await pool.query('delete from licenses where key_hash = $1', [sha256(normalizeKey(key))])
       : await pool.query('delete from licenses where id = $1', [id]);
+    if (!r.rowCount) return fail(res, 404, '卡密不存在');
     res.json({ ok: true, removed: r.rowCount });
   } catch (e) {
     console.error('[delete]', e);
