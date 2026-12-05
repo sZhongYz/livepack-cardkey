@@ -24,7 +24,7 @@ const pool = new Pool({
 });
 
 const app = express();
-app.use(express.json({ limit: '32kb' }));
+app.use(express.json({ limit: '512kb' }));
 const rawZipBody = express.raw({ type: '*/*', limit: '512mb' });
 
 // ============ 更新包托管 ============
@@ -456,6 +456,231 @@ app.post('/api/admin/cleanup', adminOnly, async (req, res) => {
   } catch (e) {
     console.error('[cleanup]', e);
     res.status(500).json({ ok: false, msg: '服务器错误' });
+  }
+});
+
+// ============ 主播积分榜 ============
+let pointsTableReady = false;
+async function ensurePointsTables() {
+  if (pointsTableReady) return;
+  await pool.query(
+    `CREATE TABLE IF NOT EXISTS points_clients (
+       id TEXT PRIMARY KEY,
+       name TEXT, machine TEXT, version TEXT, ip TEXT,
+       ranking TEXT NOT NULL DEFAULT '',
+       updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+     );
+     CREATE TABLE IF NOT EXISTS points_overrides (
+       client_id TEXT NOT NULL,
+       nick TEXT NOT NULL,
+       tag CHAR(1) NOT NULL,
+       delta BIGINT NOT NULL DEFAULT 0,
+       last_effective BIGINT,
+       updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+       PRIMARY KEY (client_id, nick, tag)
+     );
+     ALTER TABLE points_overrides ADD COLUMN IF NOT EXISTS last_effective BIGINT;`
+  );
+  pointsTableReady = true;
+}
+
+function parseRanking(ranking) {
+  const periods = { W: {}, M: {} };
+  for (const raw of String(ranking || '').split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    const a = line.split('|');
+    if (a.length < 4) continue;
+    const tag = a[0];
+    if (tag !== 'W' && tag !== 'M') continue;
+    const v = parseInt(a[3], 10);
+    if (!Number.isFinite(v)) continue;
+    const p = a[1], nick = a[2];
+    if (!periods[tag][p]) periods[tag][p] = {};
+    periods[tag][p][nick] = (periods[tag][p][nick] || 0) + v;
+  }
+  const out = { W: { period: '', map: {} }, M: { period: '', map: {} } };
+  for (const tag of ['W', 'M']) {
+    const keys = Object.keys(periods[tag]).sort();
+    if (!keys.length) continue;
+    out[tag].period = keys[keys.length - 1];
+    out[tag].map = periods[tag][out[tag].period];
+  }
+  return out;
+}
+
+async function effectivePoints(clientId, ranking) {
+  const eff = parseRanking(ranking);
+  const { rows } = await pool.query(
+    'SELECT nick, tag, delta FROM points_overrides WHERE client_id = $1',
+    [clientId]
+  );
+  for (const r of rows) {
+    const tag = r.tag;
+    const d = Number(r.delta) || 0;
+    if (!d || !eff[tag]) continue;
+    eff[tag].map[r.nick] = (eff[tag].map[r.nick] || 0) + d;
+  }
+  return eff;
+}
+
+function clientIp(req) {
+  const xf = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return xf || String(req.ip || '');
+}
+
+// 主播端下一次上传时，如果上传值已经等于修正后的分，说明修正已生效，删掉修正避免重复叠加
+async function applyOverridesOnUpload(clientId, ranking) {
+  const raw = parseRanking(ranking);
+  const { rows } = await pool.query(
+    'SELECT nick, tag, delta, last_effective FROM points_overrides WHERE client_id = $1',
+    [clientId]
+  );
+  for (const r of rows) {
+    const cur = raw[r.tag] ? Number(raw[r.tag].map[r.nick] || 0) : 0;
+    if (r.last_effective !== null && cur === Number(r.last_effective)) {
+      await pool.query(
+        'DELETE FROM points_overrides WHERE client_id = $1 AND nick = $2 AND tag = $3',
+        [clientId, r.nick, r.tag]
+      );
+    } else {
+      await pool.query(
+        'UPDATE points_overrides SET last_effective = $4 WHERE client_id = $1 AND nick = $2 AND tag = $3',
+        [clientId, r.nick, r.tag, cur + Number(r.delta)]
+      );
+    }
+  }
+}
+
+app.post('/points/upload', async (req, res) => {
+  try {
+    await ensurePointsTables();
+    const b = req.body || {};
+    const need = process.env.POINTS_UPLOAD_TOKEN || '';
+    if (need && String(b.token || '') !== need) return res.status(403).json({ ok: false, msg: 'bad token' });
+    const id = String(b.id || b.machine || clientIp(req)).trim().slice(0, 80);
+    if (!id) return res.status(400).json({ ok: false, msg: 'missing id' });
+    const ranking = String(b.ranking || '').slice(0, 500000);
+    await pool.query(
+      `INSERT INTO points_clients (id, name, machine, version, ip, ranking, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,now())
+       ON CONFLICT (id) DO UPDATE SET
+         name = EXCLUDED.name, machine = EXCLUDED.machine, version = EXCLUDED.version,
+         ip = EXCLUDED.ip, ranking = EXCLUDED.ranking, updated_at = now()`,
+      [id, String(b.name || '').slice(0, 60), String(b.machine || '').slice(0, 60),
+       String(b.version || '').slice(0, 20), clientIp(req), ranking]
+    );
+    await applyOverridesOnUpload(id, ranking);
+    res.json({ ok: true });
+  } catch (e) {
+    console.error('[points/upload]', e);
+    res.status(500).json({ ok: false, msg: '服务器错误' });
+  }
+});
+
+app.get('/points/list', async (_req, res) => {
+  try {
+    await ensurePointsTables();
+    const { rows } = await pool.query(
+      `SELECT id, name, machine, version, ip, ranking, updated_at,
+              EXTRACT(EPOCH FROM (now() - updated_at))::int AS age
+       FROM points_clients ORDER BY updated_at DESC`
+    );
+    const clients = [];
+    for (const r of rows) {
+      const eff = await effectivePoints(r.id, r.ranking);
+      clients.push({
+        id: r.id, name: r.name || '', machine: r.machine || '', version: r.version || '',
+        ip: r.ip || '', updatedAt: r.updated_at,
+        online: (Number(r.age) || 99999) <= 90,
+        weekPeriod: eff.W.period, monthPeriod: eff.M.period,
+        weekCount: Object.keys(eff.W.map).length, monthCount: Object.keys(eff.M.map).length
+      });
+    }
+    res.json({ ok: true, clients });
+  } catch (e) {
+    console.error('[points/list]', e);
+    res.status(500).json({ ok: false, msg: '服务器错误' });
+  }
+});
+
+app.get('/points/detail', async (req, res) => {
+  try {
+    await ensurePointsTables();
+    const id = String(req.query.id || '').trim();
+    if (!id) return res.status(400).json({ ok: false, msg: 'missing id' });
+    const { rows } = await pool.query('SELECT id,name,machine,version,ip,ranking,updated_at FROM points_clients WHERE id = $1', [id]);
+    if (!rows.length) return res.status(404).json({ ok: false, msg: 'not found' });
+    const r = rows[0];
+    const eff = await effectivePoints(id, r.ranking);
+    const flat = (tag) => Object.keys(eff[tag].map)
+      .map((nick) => ({ nick, points: eff[tag].map[nick] }))
+      .sort((a, b) => b.points - a.points);
+    res.json({
+      ok: true,
+      client: { id: r.id, name: r.name, machine: r.machine, version: r.version, ip: r.ip, updatedAt: r.updated_at },
+      week: { period: eff.W.period, entries: flat('W') },
+      month: { period: eff.M.period, entries: flat('M') }
+    });
+  } catch (e) {
+    console.error('[points/detail]', e);
+    res.status(500).json({ ok: false, msg: '服务器错误' });
+  }
+});
+
+// 改分：存差值，避免主播端下次上传把修正覆盖掉
+app.post('/points/edit', adminOnly, async (req, res) => {
+  try {
+    await ensurePointsTables();
+    const b = req.body || {};
+    const id = String(b.id || '').trim();
+    const nick = String(b.nick || '').trim();
+    if (!id || !nick) return res.status(400).json({ ok: false, msg: '缺少主播或昵称' });
+    const { rows } = await pool.query('SELECT ranking FROM points_clients WHERE id = $1', [id]);
+    if (!rows.length) return res.status(404).json({ ok: false, msg: '主播不存在' });
+    const eff = await effectivePoints(id, rows[0].ranking);
+    const targets = [{ tag: 'W', val: b.week }, { tag: 'M', val: b.month }];
+    for (const t of targets) {
+      if (t.val === undefined || t.val === null || String(t.val).trim() === '') continue;
+      const desired = Math.max(0, Math.round(Number(t.val)));
+      if (!Number.isFinite(desired)) continue;
+      const cur = Number(eff[t.tag].map[nick] || 0);
+      const delta = desired - cur;
+      if (!delta) continue;
+      await pool.query(
+        `INSERT INTO points_overrides (client_id, nick, tag, delta, last_effective, updated_at)
+         VALUES ($1,$2,$3,$4,$5,now())
+         ON CONFLICT (client_id, nick, tag)
+         DO UPDATE SET delta = points_overrides.delta + EXCLUDED.delta,
+                       last_effective = EXCLUDED.last_effective,
+                       updated_at = now()`,
+        [id, nick, t.tag, delta, desired]
+      );
+    }
+    res.json({ ok: true });
+  } catch (e) {
+    console.error('[points/edit]', e);
+    res.status(500).json({ ok: false, msg: '服务器错误' });
+  }
+});
+
+// 客户端拉取修正后的绝对分：W|昵称|分数 / M|昵称|分数
+app.get('/points/corrections', async (req, res) => {
+  try {
+    await ensurePointsTables();
+    const id = String(req.query.id || '').trim();
+    if (!id) return res.type('text/plain; charset=utf-8').send('');
+    const { rows } = await pool.query('SELECT ranking FROM points_clients WHERE id = $1', [id]);
+    if (!rows.length) return res.type('text/plain; charset=utf-8').send('');
+    const eff = await effectivePoints(id, rows[0].ranking);
+    const lines = [];
+    for (const tag of ['W', 'M']) {
+      for (const nick of Object.keys(eff[tag].map)) lines.push(tag + '|' + nick + '|' + eff[tag].map[nick]);
+    }
+    res.type('text/plain; charset=utf-8').send(lines.join('\n'));
+  } catch (e) {
+    console.error('[points/corrections]', e);
+    res.type('text/plain; charset=utf-8').send('');
   }
 });
 
